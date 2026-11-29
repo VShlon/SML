@@ -272,6 +272,10 @@ final class PushState: ObservableObject {
             }
 
             if rawDeeplink.lowercased().hasPrefix("sml://") {
+                if let appURL = URL(string: rawDeeplink), let host = appURL.host,
+                   let known = SMLRoutes.url(forAppHost: host) {
+                    return known
+                }
                 let rest = String(rawDeeplink.dropFirst("sml://".count))
                 let path = rest.hasPrefix("/") ? rest : "/" + rest
                 return URL(string: path, relativeTo: base)?.absoluteURL

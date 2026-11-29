@@ -28,6 +28,83 @@ extension Notification.Name {
     static let smlPresentMainWindowPage = Notification.Name("smlPresentMainWindowPage")
 }
 
+// MARK: - Routes (one truth for iPhone and iPad; Android RoleRoutes.kt mirrors it 1:1)
+
+enum SMLRoutes {
+
+    static let base = "https://stmaryslandscaping.ca"
+
+    /// Tab that owns a site URL for the role. Anything not owned by a tab returns .left1.
+    static func tab(for url: URL, mode: RoleState.Mode) -> Tab {
+        let path = url.path.lowercased()
+        func has(_ parts: String...) -> Bool { parts.contains { path.contains($0) } }
+        switch mode {
+        case .guest:
+            if has("/account", "/login", "/register", "/lost-password", "/reset-password") { return .left2 }
+            if has("/new-request") { return .center }
+            if has("/services") { return .right1 }
+        case .client:
+            if has("/my-requests") { return .left2 }
+            if has("/new-request") { return .center }
+            if has("/account") { return .right1 }
+        case .worker:
+            if has("/account-workday") { return .left2 }
+            if has("/tasks-today") { return .center }
+            if has("/account-report") { return .right1 }
+        case .accountant:
+            if has("/monthly-billing") { return .left2 }
+            if has("/account-workday") { return .center }
+            if has("/payroll-review") { return .right1 }
+        case .admin:
+            if has("/create-task") { return .left2 }
+            if has("/workspace") { return .center }
+            if has("/all-tasks") { return .right1 }
+        case .owner, .menager:
+            if has("/tasks-today") { return .left2 }
+            if has("/account-workday") { return .center }
+            if has("/task-history") { return .right1 }
+        }
+        return .left1
+    }
+
+    /// Guests and clients have a native Home in the first tab: it cannot show a web page.
+    static func hasNativeHome(_ mode: RoleState.Mode) -> Bool {
+        mode == .guest || mode == .client
+    }
+
+    static func isHomePath(_ url: URL) -> Bool {
+        let p = url.path
+        return p.isEmpty || p == "/"
+    }
+
+    /// Title for a page opened over the app (a page no tab owns).
+    static func pageTitle(for url: URL) -> String {
+        let parts = url.path.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        guard let first = parts.first else { return "St. Marys Landscaping" }
+        let known: [String: String] = [
+            "projects": "Projects", "services": "Services", "materials": "Materials",
+            "contact": "Contact", "order-history": "Order History", "account-addresses": "Addresses",
+            "account-report": "Support", "account": "Account", "privacy-policy": "Privacy Policy",
+            "terms-of-service": "Terms of Service", "account-details": "Account Details"
+        ]
+        if let t = known[first.lowercased()] { return t }
+        return first.replacingOccurrences(of: "-", with: " ").capitalized
+    }
+
+    /// sml:// host -> site URL (widgets, shortcuts, Live Activity taps).
+    static func url(forAppHost host: String) -> URL? {
+        let map: [String: String] = [
+            "tasks-today": "/tasks-today/", "tasks": "/tasks-today/", "workday": "/account-workday/",
+            "home": "/", "requests": "/my-requests/", "quote": "/new-request/", "new-request": "/new-request/",
+            "account": "/account/", "workspace": "/workspace/", "all-tasks": "/all-tasks/",
+            "create": "/create-task/", "report": "/account-report/", "services": "/services/",
+            "billing": "/monthly-billing/", "payroll": "/payroll-review/", "task-history": "/task-history/"
+        ]
+        guard let path = map[host.lowercased()] else { return nil }
+        return URL(string: base + path)
+    }
+}
+
 struct ContentView: View {
 
     @Environment(\.scenePhase) private var scenePhase
@@ -105,6 +182,11 @@ struct ContentView: View {
 
             applyTabBarAppearance()
 
+            if newMode == .guest {
+                if #available(iOS 16.2, *) { SMLLiveActivityManager.shared.endAllForSignOut() }
+                smlWidgetWrite(role: "guest")
+            }
+
             // If a widget route was stored while the role was still loading, apply it now.
             if oldMode == .guest, newMode != .guest, let route = pendingWidgetRoute {
                 pendingWidgetRoute = nil
@@ -124,18 +206,13 @@ struct ContentView: View {
             // If a Siri route was stored while the role was still unknown, apply it now.
             if oldMode == .guest, newMode != .guest, let route = pendingSiriRoute {
                 pendingSiriRoute = nil
-                let tab = siriTab(for: route, mode: newMode)
-                suppressReloadOnce = true
-                selected = tab
-                lastNonMoreTab = tab
+                selectProgrammatically(siriTab(for: route, mode: newMode))
                 return
             }
 
             let fallback = tabForRoleTransition(from: oldMode, to: newMode, current: lastNonMoreTab)
 
-            suppressReloadOnce = true
-            selected = fallback
-            lastNonMoreTab = fallback
+            selectProgrammatically(fallback)
             resetAllTabsToRoot()
         }
         .onChange(of: selected) { _, newTab in
@@ -187,8 +264,7 @@ struct ContentView: View {
                 let rawValue = note.userInfo?["tab"] as? String,
                 let tab = Tab(rawValue: rawValue)
             else { return }
-            suppressReloadOnce = true
-            selected = tab
+            selectProgrammatically(tab)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -197,9 +273,7 @@ struct ContentView: View {
 
                 if needsHomeRefreshAfterExternal {
                     needsHomeRefreshAfterExternal = false
-                    suppressReloadOnce = true
-                    selected = .left1
-                    lastNonMoreTab = .left1
+                    selectProgrammatically(.left1)
                     resetAllTabsToRoot()
                 }
 
@@ -704,87 +778,38 @@ struct ContentView: View {
         right1Command = nil
     }
 
-    private func targetTab(for url: URL, mode: RoleState.Mode) -> Tab {
-        let path = url.path.lowercased()
-
-        switch mode {
-        case .guest:
-            if path.contains("/services") {
-                return .left2
-            } else if path.contains("/new-request") {
-                return .center
-            } else if path.contains("/projects") {
-                return .right1
+    /// The one way to open a site URL in the app (push, universal link, widget, shortcut).
+    /// A page no tab owns opens over the app for guests and clients (their first tab is native).
+    private func openSiteURL(_ url: URL, commandId: UUID = UUID(), mode: RoleState.Mode) {
+        if showMoreSheet { showMoreSheet = false }
+        let target = SMLRoutes.tab(for: url, mode: mode)
+        if target == .left1 && SMLRoutes.hasNativeHome(mode) {
+            if SMLRoutes.isHomePath(url) {
+                selectProgrammatically(.left1)
             } else {
-                return .left1
+                mainWindowPage = MainWindowPage(title: SMLRoutes.pageTitle(for: url), url: url)
             }
-
-        case .client:
-            if path.contains("/my-requests") {
-                return .left2
-            } else if path.contains("/new-request") {
-                return .center
-            } else if path.contains("/account") {
-                return .right1
-            } else {
-                return .left1
-            }
-
-        case .worker:
-            if path.contains("/account-workday") {
-                return .left2
-            } else if path.contains("/tasks-today") {
-                return .center
-            } else if path.contains("/account-report") {
-                return .right1
-            } else {
-                return .left1
-            }
-
-        case .accountant:
-            if path.contains("/monthly-billing") {
-                return .left2
-            } else if path.contains("/account-workday") {
-                return .center
-            } else if path.contains("/payroll-review") {
-                return .right1
-            } else {
-                return .left1
-            }
-
-        case .admin:
-            if path.contains("/create-task") {
-                return .left2
-            } else if path.contains("/workspace") {
-                return .center
-            } else if path.contains("/all-tasks") {
-                return .right1
-            } else {
-                return .left1
-            }
-
-        case .owner:
-            if path.contains("/tasks-today") {
-                return .left2
-            } else if path.contains("/account-workday") || path.contains("/workday") {
-                return .center
-            } else if path.contains("/task-history") {
-                return .right1
-            } else {
-                return .left1
-            }
-
-        case .menager:
-            if path.contains("/tasks-today") {
-                return .left2
-            } else if path.contains("/account-workday") {
-                return .center
-            } else if path.contains("/task-history") {
-                return .right1
-            } else {
-                return .left1
-            }
+            return
         }
+        let command = WebNavigationCommand(id: commandId, url: url)
+        switch target {
+        case .left1:  left1Command = command
+        case .left2:  left2Command = command
+        case .center: centerCommand = command
+        case .right1: right1Command = command
+        case .right2: return
+        }
+        selectProgrammatically(target)
+    }
+
+    /// Selects a tab without the reset a user tap does. The flag is only set when the
+    /// selection really changes, so it can never stay stuck and swallow the next tap.
+    private func selectProgrammatically(_ tab: Tab) {
+        if selected != tab {
+            suppressReloadOnce = true
+            selected = tab
+        }
+        lastNonMoreTab = tab
     }
 
     // MARK: - Siri Shortcut routing
@@ -797,9 +822,7 @@ struct ContentView: View {
             pendingSiriRoute = route
             return
         }
-        let tab = siriTab(for: route, mode: roleState.mode)
-        suppressReloadOnce = true
-        selected = tab
+        selectProgrammatically(siriTab(for: route, mode: roleState.mode))
     }
 
     private func siriTab(for route: String, mode: RoleState.Mode) -> Tab {
@@ -849,38 +872,16 @@ struct ContentView: View {
     }
 
     private func applyUniversalLink(_ url: URL, mode: RoleState.Mode) {
-        // The first tab is a native home screen for guests and clients, so it
-        // cannot receive a web navigation command. Use a web-backed tab for
-        // any non-home page that does not have its own tab mapping.
-        var target = targetTab(for: url, mode: mode)
-        if target == .left1,
-           (mode == .guest || mode == .client),
-           url.path != "/" {
-            target = .right1
-        }
-        let command = WebNavigationCommand(id: UUID(), url: url)
-
-        if showMoreSheet { showMoreSheet = false }
-        suppressReloadOnce = true
-
-        switch target {
-        case .left1:  left1Command = command
-        case .left2:  left2Command = command
-        case .center: centerCommand = command
-        case .right1: right1Command = command
-        case .right2: return
-        }
-
-        selected = target
-        lastNonMoreTab = target
+        openSiteURL(url, mode: mode)
     }
 
     private func routeFromWidget(_ url: URL, mode: RoleState.Mode) {
         guard url.scheme == "sml" else { return }
         let host = url.host ?? ""
 
-        // Role not loaded yet - defer until mode is known (same pattern as Siri routes).
-        if mode == .guest {
+        // A signed-in role still restoring: defer until it is known (same as Siri routes).
+        // A real guest is routed right away.
+        if mode == .guest, UserDefaults.standard.string(forKey: "sml.role.mode") != nil {
             pendingWidgetRoute = host
             return
         }
@@ -889,130 +890,11 @@ struct ContentView: View {
     }
 
     private func applyWidgetRoute(_ host: String, mode: RoleState.Mode) {
-        let target = widgetTab(for: host, mode: mode)
-
-        if showMoreSheet { showMoreSheet = false }
-
-        // Always suppress the tab-selection reset so onChange(of: selected) does NOT
-        // call resetTabToRoot (which would load the tab's default URL and override
-        // the navigation command below).
-        suppressReloadOnce = true
-
-        // Navigate the target tab's WebView to the correct URL, not just switch tabs.
-        if let dest = widgetDestURL(for: host) {
-            let cmd = WebNavigationCommand(id: UUID(), url: dest)
-            switch target {
-            case .left1:  left1Command  = cmd
-            case .left2:  left2Command  = cmd
-            case .center: centerCommand = cmd
-            case .right1: right1Command = cmd
-            default: break
-            }
-        }
-
-        selected = target
-        lastNonMoreTab = target
-    }
-
-    // Maps a widget sml:// host to its canonical web URL.
-    private func widgetDestURL(for host: String) -> URL? {
-        switch host {
-        case "tasks-today": return URL(string: "https://stmaryslandscaping.ca/tasks-today/")
-        case "workday":     return URL(string: "https://stmaryslandscaping.ca/account-workday/")
-        case "home":        return URL(string: "https://stmaryslandscaping.ca/")
-        case "requests":    return URL(string: "https://stmaryslandscaping.ca/my-requests/")
-        case "quote":       return URL(string: "https://stmaryslandscaping.ca/new-request/")
-        case "account":     return URL(string: "https://stmaryslandscaping.ca/account/")
-        case "workspace":   return URL(string: "https://stmaryslandscaping.ca/workspace/")
-        case "all-tasks":   return URL(string: "https://stmaryslandscaping.ca/all-tasks/")
-        case "create":      return URL(string: "https://stmaryslandscaping.ca/create-task/")
-        case "report":      return URL(string: "https://stmaryslandscaping.ca/account-report/")
-        case "services":    return URL(string: "https://stmaryslandscaping.ca/services/")
-        case "billing":     return URL(string: "https://stmaryslandscaping.ca/monthly-billing/")
-        case "payroll":     return URL(string: "https://stmaryslandscaping.ca/payroll-review/")
-        default:            return nil
-        }
-    }
-
-    // Direct mapping: sml:// host -> Tab per role layout.
-    //
-    // worker:     left1=home  left2=workday   center=tasks-today  right1=report
-    // accountant: left1=home  left2=billing   center=workday      right1=payroll
-    // admin:      left1=home  left2=create    center=workspace    right1=all-tasks
-    // owner:      left1=home  left2=tasks-today  center=workday    right1=task-history
-    // menager:    left1=home  left2=tasks-today  center=workday    right1=task-history
-    // client:     left1=home  left2=requests  center=quote        right1=account
-    // guest:      left1=home  left2=account   center=quote        right1=services
-    private func widgetTab(for host: String, mode: RoleState.Mode) -> Tab {
-        switch host {
-        case "home":
-            return .left1
-
-        case "tasks-today":
-            switch mode {
-            case .worker:               return .center
-            case .owner, .menager:      return .left2
-            default:                    return .left1
-            }
-
-        case "workday":
-            switch mode {
-            case .worker:                        return .left2
-            case .accountant, .owner, .menager:  return .center
-            default:                             return .left1
-            }
-
-        case "workspace":
-            return mode == .admin ? .center : .left1
-
-        case "all-tasks":
-            switch mode {
-            case .admin: return .right1
-            default:     return .left1
-            }
-
-        case "task-history":
-            switch mode {
-            case .owner, .menager: return .right1
-            default:               return .left1
-            }
-
-        case "create":
-            switch mode {
-            case .admin: return .left2
-            default:     return .left1
-            }
-
-        case "billing":
-            return mode == .accountant ? .left2 : .left1
-
-        case "payroll":
-            return mode == .accountant ? .right1 : .left1
-
-        case "report":
-            return mode == .worker ? .right1 : .left1
-
-        case "requests":
-            return mode == .client ? .left2 : .left1
-
-        case "account":
-            switch mode {
-            case .client:  return .right1
-            case .owner:   return .left1
-            default:       return .left1
-            }
-
-        case "quote":
-            switch mode {
-            case .guest, .client: return .center
-            default:              return .left1
-            }
-
-        case "services":
-            return mode == .guest ? .right1 : .left1
-
-        default:
-            return .left1
+        if let dest = SMLRoutes.url(forAppHost: host) {
+            openSiteURL(dest, mode: mode)
+        } else {
+            if showMoreSheet { showMoreSheet = false }
+            selectProgrammatically(.left1)
         }
     }
 
@@ -1021,38 +903,14 @@ struct ContentView: View {
 
         clearNavigationCommands()
 
-        if showMoreSheet {
-            showMoreSheet = false
-        }
-
         if isExternalURL(url) {
+            if showMoreSheet { showMoreSheet = false }
             needsHomeRefreshAfterExternal = true
-            suppressReloadOnce = true
-            selected = .left1
-            lastNonMoreTab = .left1
+            selectProgrammatically(.left1)
             openExternally(url)
             return
         }
 
-        let target = targetTab(for: url, mode: mode)
-
-        suppressReloadOnce = true
-        selected = target
-        lastNonMoreTab = target
-
-        let nav = WebNavigationCommand(id: cmd.id, url: url)
-
-        switch target {
-        case .left1:
-            left1Command = nav
-        case .left2:
-            left2Command = nav
-        case .center:
-            centerCommand = nav
-        case .right1:
-            right1Command = nav
-        case .right2:
-            break
-        }
+        openSiteURL(url, commandId: cmd.id, mode: mode)
     }
 }

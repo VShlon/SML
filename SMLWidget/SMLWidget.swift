@@ -524,7 +524,7 @@ struct SMLMediumWidgetView: View {
                     }
                 }
                 if e.tasks.isEmpty {
-                    Text("Loading tasks...")
+                    Text(e.taskCount == 0 ? "Nothing left for today" : "Open the app to load your tasks")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
@@ -712,7 +712,7 @@ struct SMLLargeWidgetView: View {
                 .frame(height: 0.5)
                 .padding(.vertical, 2)
             if e.tasks.isEmpty {
-                Text("Loading tasks...")
+                Text(e.taskCount == 0 ? "Nothing left for today" : "Open the app to load your tasks")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             } else {

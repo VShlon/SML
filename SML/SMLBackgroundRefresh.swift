@@ -22,6 +22,7 @@ import Foundation
 
 extension Notification.Name {
     static let smlAppForegroundRefresh = Notification.Name("smlAppForegroundRefresh")
+    static let smlSiteVersionChanged = Notification.Name("smlSiteVersionChanged")
 }
 
 enum SMLBackgroundRefresh {
@@ -214,15 +215,24 @@ enum SMLBackgroundRefresh {
         // Re-schedule immediately so iOS knows we want recurring access.
         scheduleNext()
 
-        fetchAndWrite { success in
-            task.setTaskCompleted(success: success)
+        // The task is completed exactly once: by the fetch or by the expiry, whichever is first.
+        let lock = NSLock()
+        var done = false
+        let finish: (Bool) -> Void = { success in
+            lock.lock()
+            let first = !done
+            done = true
+            lock.unlock()
+            if first { task.setTaskCompleted(success: success) }
         }
 
-        // iOS will kill the task after a short window - signal expiry cleanly.
-        // fetchAndWrite's URLSession task will be cancelled by the system automatically.
         task.expirationHandler = {
             NSLog("[BGRefresh] task expired before completion")
-            task.setTaskCompleted(success: false)
+            finish(false)
+        }
+
+        fetchAndWrite { success in
+            finish(success)
         }
     }
 }

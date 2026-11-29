@@ -196,10 +196,8 @@ struct iPadRootView: View {
 
         if item?.id == .left1 && roleState.mode == .guest {
             NativeGuestHomeView()
-                .ignoresSafeArea(edges: .top)
         } else if item?.id == .left1 && roleState.mode == .client {
             NativeClientHomeView()
-                .ignoresSafeArea(edges: .top)
         } else if let item, let url = URL(string: item.url) {
             WebView(
                 url: url,
@@ -294,73 +292,15 @@ struct iPadRootView: View {
     }
 
     private func applyUniversalLink(_ url: URL) {
-        let items = sidebarItems(for: roleState.mode)
-        var targetTab = pushTab(for: url.path.lowercased(), mode: roleState.mode)
-        if targetTab == .left1,
-           (roleState.mode == .guest || roleState.mode == .client),
-           url.path != "/" {
-            targetTab = .right1
-        }
-        guard let item = items.first(where: { $0.id == targetTab }) else { return }
-        commands[item.id] = WebNavigationCommand(id: UUID(), url: url)
-        selectedItem = item
+        openSiteURL(url, commandId: UUID())
     }
 
     private func handleWidgetURL(_ url: URL) {
         guard url.scheme == "sml" else { return }
-        let items = sidebarItems(for: roleState.mode)
-        let host  = url.host ?? ""
-
-        let targetTab = widgetTab(for: host, mode: roleState.mode)
-        if let item = items.first(where: { $0.id == targetTab }) {
-            selectedItem = item
-        }
-    }
-
-    private func widgetTab(for host: String, mode: RoleState.Mode) -> Tab {
-        switch host {
-        case "home":        return .left1
-        case "tasks-today":
-            switch mode {
-            case .worker:          return .center
-            case .owner, .menager: return .left2
-            default:               return .left1
-            }
-        case "workday":
-            switch mode {
-            case .worker:                       return .left2
-            case .accountant, .owner, .menager: return .center
-            default:                            return .left1
-            }
-        case "workspace":   return mode == .admin ? .center : .left1
-        case "all-tasks":
-            switch mode {
-            case .admin: return .right1
-            default:     return .left1
-            }
-        case "task-history":
-            switch mode {
-            case .owner, .menager: return .right1
-            default:               return .left1
-            }
-        case "create":
-            switch mode {
-            case .admin: return .left2
-            default:     return .left1
-            }
-        case "billing":     return mode == .accountant ? .left2 : .left1
-        case "payroll":     return mode == .accountant ? .right1 : .left1
-        case "report":      return mode == .worker ? .right1 : .left1
-        case "requests":    return mode == .client ? .left2 : .left1
-        case "account":
-            switch mode {
-            case .client: return .right1
-            case .owner:  return .left1
-            default:      return .left1
-            }
-        case "quote":       return (mode == .guest || mode == .client) ? .center : .left1
-        case "services":    return mode == .guest ? .right1 : .left1
-        default:            return .left1
+        if let dest = SMLRoutes.url(forAppHost: url.host ?? "") {
+            openSiteURL(dest, commandId: UUID())
+        } else {
+            selectedItem = sidebarItems(for: roleState.mode).first
         }
     }
 
@@ -368,43 +308,34 @@ struct iPadRootView: View {
 
     private func handlePushCommand(_ cmd: PushState.PushOpenCommand) {
         guard let url = cmd.url else { return }
-
-        let path  = url.path.lowercased()
-        let items = sidebarItems(for: roleState.mode)
-
-        let targetTab = pushTab(for: path, mode: roleState.mode)
-        if let item = items.first(where: { $0.id == targetTab }) {
-            commands[item.id] = WebNavigationCommand(id: cmd.id, url: url)
-            selectedItem = item
+        let host = (url.host ?? "").lowercased()
+        let isSite = host.isEmpty || host == "stmaryslandscaping.ca" || host.hasSuffix(".stmaryslandscaping.ca")
+        if !isSite, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            needsHomeRefreshAfterExternal = true
+            UIApplication.shared.open(url)
+            return
         }
+        openSiteURL(url, commandId: cmd.id)
     }
 
-    private func pushTab(for path: String, mode: RoleState.Mode) -> Tab {
-        switch mode {
-        case .worker:
-            if path.contains("/account-workday") { return .left2 }
-            if path.contains("/tasks-today")     { return .center }
-            if path.contains("/account-report")  { return .right1 }
-        case .accountant:
-            if path.contains("/monthly-billing") { return .left2 }
-            if path.contains("/account-workday") { return .center }
-            if path.contains("/payroll-review")  { return .right1 }
-        case .admin:
-            if path.contains("/create-task")     { return .left2 }
-            if path.contains("/workspace")       { return .center }
-            if path.contains("/all-tasks")       { return .right1 }
-            if path.contains("/account-workday") { return .center }
-        case .owner, .menager:
-            if path.contains("/tasks-today")     { return .left2 }
-            if path.contains("/account-workday") { return .center }
-            if path.contains("/task-history")    { return .right1 }
-        case .client:
-            if path.contains("/my-requests")     { return .left2 }
-            if path.contains("/new-request")     { return .center }
-            if path.contains("/account")         { return .right1 }
-        default: break
+    /// Same rules as the iPhone (SMLRoutes): the owning item gets the URL; a page no item owns
+    /// opens over the app for guests and clients, whose Home is native.
+    private func openSiteURL(_ url: URL, commandId: UUID) {
+        showMoreSheet = false
+        let mode = roleState.mode
+        let items = sidebarItems(for: mode)
+        let target = SMLRoutes.tab(for: url, mode: mode)
+        if target == .left1 && SMLRoutes.hasNativeHome(mode) {
+            if SMLRoutes.isHomePath(url) {
+                selectedItem = items.first
+            } else {
+                mainWindowPage = MainWindowPage(title: SMLRoutes.pageTitle(for: url), url: url)
+            }
+            return
         }
-        return .left1
+        guard let item = items.first(where: { $0.id == target }) else { return }
+        commands[item.id] = WebNavigationCommand(id: commandId, url: url)
+        selectedItem = item
     }
 
     // MARK: - Helpers
@@ -464,6 +395,8 @@ struct MainWindowWebScreen: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Close") { dismiss() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .tint(Color(red: 67 / 255.0, green: 130 / 255.0, blue: 57 / 255.0))
                 }
             }
         }

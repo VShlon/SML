@@ -127,6 +127,14 @@ final class RoleState: ObservableObject {
                     return
                 }
 
+                // A guest answer from URLSession is not trusted for logout: at cold start
+                // HTTPCookieStorage may not have the session cookie yet, and the app flickered
+                // between guest and the real role, resetting every tab. Logout is confirmed by
+                // the web view bridge (setRoleFromBridge), which always has the real cookies.
+                if self.isExplicitUnauthorized(dict), self.currentAuthorizedMode() != nil {
+                    self.keepAuthorizedRoleIfPossible()
+                    return
+                }
                 self.resolveAndApply(from: dict)
 
             } catch {

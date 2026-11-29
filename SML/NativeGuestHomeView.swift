@@ -66,7 +66,7 @@ struct NativeGuestHomeView: View {
             }
         }
         .background(bg)
-        .ignoresSafeArea(edges: .top)
+        .smlSolidStatusBar()
         .tint(brand)
     }
 
@@ -119,7 +119,7 @@ struct NativeGuestHomeView: View {
                 Spacer().frame(height: 20)
 
                 Text("Landscape\nDesign, Build\n& Care")
-                    .font(.system(size: 34, weight: .bold))
+                    .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(.white)
                     .lineSpacing(1)
 
@@ -144,7 +144,7 @@ struct NativeGuestHomeView: View {
                             .background(brand)
                             .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SMLPressStyle())
 
                     Button {
                         open(.right1)
@@ -156,14 +156,14 @@ struct NativeGuestHomeView: View {
                             .padding(.vertical, 12)
                             .overlay(Capsule().stroke(.white.opacity(0.55), lineWidth: 1.5))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SMLPressStyle())
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 34)
-            .padding(.top, 66)
+            .padding(.bottom, 30)
+            .padding(.top, 30)
         }
-        .frame(height: 380)
+        .frame(height: 340)
     }
 
     // MARK: - Stats
@@ -220,7 +220,7 @@ struct NativeGuestHomeView: View {
                     .foregroundStyle(brand)
                     .tracking(1.4)
                 Text("What we do")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(ink)
             }
             .padding(.horizontal, 24)
@@ -289,7 +289,7 @@ struct NativeGuestHomeView: View {
     private var ctaSection: some View {
         VStack(spacing: 14) {
             Text("Ready to get started?")
-                .font(.system(size: 24, weight: .bold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(ink)
                 .multilineTextAlignment(.center)
 
@@ -313,7 +313,7 @@ struct NativeGuestHomeView: View {
                     .background(brand)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SMLPressStyle())
 
             Button {
                 open(.left2)
@@ -328,7 +328,7 @@ struct NativeGuestHomeView: View {
                             .stroke(brand.opacity(0.45), lineWidth: 1.5)
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SMLPressStyle())
         }
         .padding(24)
         .padding(.vertical, 12)
@@ -343,7 +343,7 @@ struct NativeGuestHomeView: View {
                 .frame(height: 1)
 
             HStack(spacing: 0) {
-                contactBtn(icon: "phone.fill", label: "519-284-3111") {
+                contactBtn(icon: "phone.fill", label: "(519) 284-3111") {
                     if let url = URL(string: "tel:+15192843111") {
                         UIApplication.shared.open(url)
                     }
@@ -387,8 +387,34 @@ struct NativeGuestHomeView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.65)
             }
+            .frame(minHeight: 44)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SMLPressStyle())
         .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Shared native styles (guest and client home)
+
+/// Press feedback for native buttons: quick scale and fade, ease-out both ways.
+struct SMLPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .animation(.easeOut(duration: 0.2), value: configuration.isPressed)
+    }
+}
+
+extension View {
+    /// Solid white strip under the status bar (same as Android), so the clock and battery
+    /// stay readable when dark content scrolls up behind them.
+    func smlSolidStatusBar() -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            Color.clear
+                .frame(height: 0)
+                .background(Color.white.ignoresSafeArea(edges: .top))
+        }
     }
 }

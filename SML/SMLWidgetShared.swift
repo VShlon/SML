@@ -182,8 +182,10 @@ public func smlWidgetRead() -> SMLWidgetEntry {
     // falls back to .standard (entitlement missing). Show placeholder so the widget
     // displays meaningful content instead of a blank/guest screen.
     if updatedAt == 0 {
-        NSLog("[SMLWidget] smlWidgetRead: updatedAt=0 - App Group empty or not accessible, returning placeholder")
-        return .placeholder
+        // Never show sample addresses as if they were real tasks: until the app writes,
+        // the widget shows the neutral guest content (Free Estimate, Services).
+        NSLog("[SMLWidget] smlWidgetRead: updatedAt=0 - App Group empty or not accessible, returning guest")
+        return .guest
     }
 
     let tasks: [WidgetTask]

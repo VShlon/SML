@@ -23,7 +23,7 @@ struct SMLMoreRootView: View {
     @State private var destination: MoreDestination? = nil
 
     private let brand = Color(red: 67 / 255.0, green: 130 / 255.0, blue: 57 / 255.0)
-    private let phoneDisplay = "519-284-3111"
+    private let phoneDisplay = "(519) 284-3111"
     private let phoneTel = "5192843111"
     private let email = "info@stmaryslandscaping.ca"
 

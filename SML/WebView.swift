@@ -272,7 +272,7 @@ extension WebView {
         deinit {
             NotificationCenter.default.removeObserver(self)
             if isWatchingLocation {
-                LocationBridge.shared.stopWatching()
+                LocationBridge.shared.stopWatching(owner: self)
             }
         }
 
@@ -530,6 +530,19 @@ extension WebView {
             }
         }
 
+        /// Schemes a page uses for itself; every other non-web scheme belongs to another app.
+        static let inPageSchemes: Set<String> = ["about", "data", "blob", "javascript", "file"]
+
+        /// Map links open in the Maps app (Android does the same), never inside the page.
+        static func isMapLink(_ url: URL) -> Bool {
+            let host = (url.host ?? "").lowercased()
+            let path = url.path.lowercased()
+            if host == "maps.apple.com" || host == "maps.google.com" || host == "maps.app.goo.gl" { return true }
+            if host == "goo.gl" && path.hasPrefix("/maps") { return true }
+            if (host == "google.com" || host == "www.google.com" || host.hasSuffix(".google.com")) && path.hasPrefix("/maps") { return true }
+            return false
+        }
+
         // Назначение:
         // - Проверяет, относится ли внешний домен к списку разрешенных исключений
         private func isAllowedExternalHost(_ host: String) -> Bool {
@@ -584,7 +597,7 @@ extension WebView {
                 return
             }
 
-            if let current = webView.url, urlsEffectivelyEqual(current, cmd.url) {
+            if let current = webView.url, urlsEffectivelyEqual(current, cmd.url), cmd.url.fragment == nil {
                 // Already on this page (tab tapped again): scroll to the top instead of reloading.
                 let sv = webView.scrollView
                 let top = CGPoint(x: 0, y: -sv.adjustedContentInset.top)
@@ -616,7 +629,18 @@ extension WebView {
             }
 
             if scheme != "http" && scheme != "https" {
-                decisionHandler(.allow)
+                if Self.inPageSchemes.contains(scheme) {
+                    decisionHandler(.allow)
+                } else {
+                    openExternally(u)
+                    decisionHandler(.cancel)
+                }
+                return
+            }
+
+            if Self.isMapLink(u), navigationAction.navigationType == .linkActivated || navigationAction.targetFrame == nil {
+                openExternally(u)
+                decisionHandler(.cancel)
                 return
             }
 
@@ -645,6 +669,48 @@ extension WebView {
             decisionHandler(.allow)
         }
 
+        // MARK: - JavaScript dialogs (alert / confirm / prompt)
+        // WKWebView shows nothing without these and confirm() silently returns false.
+        // Android WebView shows its own dialog; both apps now answer every page dialog.
+
+        private func presentDialog(_ alert: UIAlertController, fallback: @escaping () -> Void) {
+            guard let host = hostViewController, host.viewIfLoaded?.window != nil else {
+                fallback()
+                return
+            }
+            var top: UIViewController = host
+            while let next = top.presentedViewController { top = next }
+            alert.view.tintColor = UIColor(red: 67 / 255.0, green: 130 / 255.0, blue: 57 / 255.0, alpha: 1)
+            top.present(alert, animated: true)
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+            presentDialog(alert, fallback: completionHandler)
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+            presentDialog(alert, fallback: { completionHandler(false) })
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                     defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping (String?) -> Void) {
+            let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+            alert.addTextField { $0.text = defaultText }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
+                completionHandler(alert?.textFields?.first?.text ?? "")
+            })
+            presentDialog(alert, fallback: { completionHandler(nil) })
+        }
+
         // Назначение:
         // - Перехватывает попытки открыть новое окно и открывает его в текущем webView
         func webView(
@@ -660,6 +726,16 @@ extension WebView {
             let scheme = (u.scheme ?? "").lowercased()
 
             if scheme == "tel" || scheme == "mailto" || scheme == "sms" || scheme == "facetime" || scheme == "facetime-audio" {
+                openExternally(u)
+                return nil
+            }
+
+            if scheme != "http" && scheme != "https" && !Self.inPageSchemes.contains(scheme) {
+                openExternally(u)
+                return nil
+            }
+
+            if Self.isMapLink(u) {
                 openExternally(u)
                 return nil
             }
@@ -724,6 +800,8 @@ extension WebView {
                     return
                 }
                 offlineRetryURLs.remove(key)
+                webView.loadHTMLString(SMLOfflinePage.html(retryURL: failedURL.absoluteString), baseURL: nil)
+                return
             }
 
             print("WEBVIEW didFailProvisionalNavigation:", error.localizedDescription)
@@ -816,12 +894,14 @@ extension WebView {
             let host = (webView.url?.host ?? "").lowercased()
             guard host == allowedHost || host.hasSuffix("." + allowedHost) else { return }
             var urlString = "/wp-json/sml/v1/live-activity/token?type=\(type)"
+            let safeType = type.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+            urlString = "/wp-json/sml/v1/live-activity/token?type=\(safeType)"
             if !orderId.isEmpty {
-                urlString += "&order_id=\(orderId)"
+                urlString += "&order_id=\(orderId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")"
             }
             let js = """
             (function() {
-              fetch('\(urlString)', {method: 'DELETE', credentials: 'include', cache: 'no-store'})
+              fetch(\(jsString(urlString)), {method: 'DELETE', credentials: 'include', cache: 'no-store'})
               .catch(function(e) {});
             })();
             """
@@ -853,6 +933,22 @@ extension WebView {
                 name: .smlAppForegroundRefresh,
                 object: nil
             )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(siteVersionChanged(_:)),
+                name: .smlSiteVersionChanged,
+                object: nil
+            )
+        }
+
+        /// The site was deployed: every open tab reloads once with fresh CSS and JS.
+        @objc private func siteVersionChanged(_ notification: Notification) {
+            guard let wv = attachedWebView, let url = wv.url else { return }
+            let host = (url.host ?? "").lowercased()
+            guard host == allowedHost || host.hasSuffix("." + allowedHost) else { return }
+            guard !foregroundReloadTriggered else { return }
+            foregroundReloadTriggered = true
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60))
         }
 
         // Prevents duplicate reload when a version change is observed.
@@ -919,16 +1015,16 @@ extension WebView {
                 NSLog("[VersionCheck] site updated %@ -> %@, absence %.0fs >= 60s - reloading", cachedVersion, newVersion, absenceSeconds)
                 DispatchQueue.main.async { [weak self, weak webView] in
                     guard let self, let webView else { return }
-                    guard !self.foregroundReloadTriggered else {
-                        NSLog("[VersionCheck] reload skipped - already triggered this cycle")
-                        return
+                    if !self.foregroundReloadTriggered {
+                        self.foregroundReloadTriggered = true
+                        webView.load(URLRequest(
+                            url: currentURL,
+                            cachePolicy: .reloadIgnoringLocalCacheData,
+                            timeoutInterval: 60
+                        ))
                     }
-                    self.foregroundReloadTriggered = true
-                    webView.load(URLRequest(
-                        url: currentURL,
-                        cachePolicy: .reloadIgnoringLocalCacheData,
-                        timeoutInterval: 60
-                    ))
+                    // The other open tabs saw no change (the version is saved now): tell them.
+                    NotificationCenter.default.post(name: .smlSiteVersionChanged, object: nil)
                 }
             }.resume()
         }
@@ -1126,8 +1222,11 @@ extension WebView {
             let usesProductionPush = (pushEnvironment == "production")
 
             // Persist sandbox flag so SMLLiveActivityManager can read it before the webview loads.
-            UserDefaults(suiteName: "group.ca.stmaryslandscaping.app")?
-                .set(!usesProductionPush, forKey: "sml_is_sandbox_push")
+            if Self.sandboxFlagWritten != !usesProductionPush {
+                Self.sandboxFlagWritten = !usesProductionPush
+                UserDefaults(suiteName: "group.ca.stmaryslandscaping.app")?
+                    .set(!usesProductionPush, forKey: "sml_is_sandbox_push")
+            }
 
             let page = webView.url?.absoluteString ?? ""
 
@@ -1374,7 +1473,29 @@ extension WebView {
 
         // Назначение:
         // - Возвращает итоговый контекст регистрации push для JS bridge
-        private func currentPushRegistrationContext() -> (
+        private typealias PushContext = (
+            environment: String,
+            distribution: String,
+            signedEnvironment: String,
+            provisioningEnvironment: String,
+            receiptEnvironment: String,
+            isTestFlight: Bool,
+            isDebugBuild: Bool,
+            isReleaseBuild: Bool
+        )
+        private static var cachedPushContext: PushContext?
+        private static var sandboxFlagWritten: Bool?
+
+        /// Read once per launch: parsing embedded.mobileprovision on every SwiftUI update
+        /// blocked the main thread.
+        private func currentPushRegistrationContext() -> PushContext {
+            if let c = Self.cachedPushContext { return c }
+            let c = computePushRegistrationContext()
+            Self.cachedPushContext = c
+            return c
+        }
+
+        private func computePushRegistrationContext() -> (
             environment: String,
             distribution: String,
             signedEnvironment: String,
@@ -1700,7 +1821,7 @@ extension WebView {
                         object: nil
                     )
                 }
-                LocationBridge.shared.startWatching()
+                LocationBridge.shared.startWatching(owner: self)
                 injectLocation(into: webView)
             } else {
                 if isWatchingLocation {
@@ -1712,7 +1833,7 @@ extension WebView {
                         object: nil
                     )
                     locationWebView = nil
-                    LocationBridge.shared.stopWatching()
+                    LocationBridge.shared.stopWatching(owner: self)
                 }
             }
         }
@@ -1757,5 +1878,44 @@ extension WebView {
 
             return "\"\""
         }
+    }
+}
+
+
+// MARK: - Offline page (same markup as Android SmlOfflinePage.kt)
+
+enum SMLOfflinePage {
+    static func html(retryURL: String) -> String {
+        let safe = retryURL
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "<", with: "")
+        return """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+        <style>
+        html,body{margin:0;height:100%;background:#F3F0E8;color:#121612;font-family:-apple-system,system-ui,sans-serif}
+        .w{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}
+        .c{max-width:340px;width:100%;background:#F7F3EA;border:1px solid rgba(18,22,18,.08);border-radius:16px;padding:28px 22px;text-align:center;animation:in .35s ease-out both}
+        .i{width:48px;height:48px;margin:0 auto 14px;border-radius:12px;background:rgba(67,130,57,.12);display:flex;align-items:center;justify-content:center}
+        .i span{width:18px;height:18px;border:2.5px solid #438239;border-top-color:transparent;border-radius:50%}
+        h1{font-size:18px;margin:0 0 6px;font-weight:700}
+        p{font-size:14px;line-height:1.45;margin:0 0 20px;color:rgba(18,22,18,.6)}
+        button{appearance:none;-webkit-appearance:none;border:0;border-radius:12px;background:#438239;color:#fff;font:600 15px -apple-system,system-ui,sans-serif;padding:14px 22px;width:100%;min-height:48px;transition:transform .2s ease-out,opacity .2s ease-out}
+        button:active{transform:scale(.97);opacity:.85}
+        .c.busy .i span{animation:sp .8s linear infinite}
+        @keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+        @keyframes sp{to{transform:rotate(360deg)}}
+        @media (prefers-reduced-motion:reduce){.c{animation:none}}
+        </style></head><body><div class="w"><div class="c">
+        <div class="i"><span></span></div>
+        <h1>No connection</h1>
+        <p>Check your internet connection and try again.</p>
+        <button id="r" type="button">Try again</button>
+        </div></div><script>
+        document.getElementById('r').addEventListener('click',function(){this.textContent='Loading...';this.disabled=true;document.querySelector('.c').classList.add('busy');location.replace('\(safe)');});
+        window.addEventListener('online',function(){location.replace('\(safe)');});
+        </script></body></html>
+        """
     }
 }

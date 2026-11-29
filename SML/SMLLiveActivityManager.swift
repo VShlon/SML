@@ -39,7 +39,8 @@ final class SMLLiveActivityManager {
 
     func startWorkday(workerName: String) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        endWorkday()
+        // A new day replaces any old card at once; it must not leave a "Day Ended" card behind.
+        endWorkday(immediate: true)
         let state = WorkdayActivityAttributes.ContentState(
             status: "active",
             adjustedStart: Date(),
@@ -65,13 +66,16 @@ final class SMLLiveActivityManager {
         observedWorkdayActivityId = activity.id
         workdayTokenTask?.cancel()
         let isSandbox = UserDefaults(suiteName: "group.ca.stmaryslandscaping.app")?.bool(forKey: "sml_is_sandbox_push") ?? false
+        // Every token is reported (iOS can rotate it); the same token is sent only once.
         workdayTokenTask = Task { [weak self] in
+            var lastHex = ""
             for await tokenData in activity.pushTokenUpdates {
                 guard !Task.isCancelled else { break }
                 let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+                guard hex != lastHex else { continue }
+                lastHex = hex
                 NSLog("[LiveActivity] workday push token: \(hex)")
                 self?.onTokenUpdate?("workday", hex, "", isSandbox)
-                break
             }
         }
     }
@@ -100,7 +104,19 @@ final class SMLLiveActivityManager {
             ? (pauseStartUnix > 0 ? Date(timeIntervalSince1970: pauseStartUnix) : Date())
             : Date(timeIntervalSince1970: 0)
 
-        if let existing = Activity<WorkdayActivityAttributes>.activities.first {
+        // Ended cards stay in .activities until iOS dismisses them, and an ended
+        // activity can no longer be updated. Reattaching to one froze "Day Ended"
+        // on the lock screen while the day was open. Clear them and use only a
+        // running activity.
+        let allActivities = Activity<WorkdayActivityAttributes>.activities
+        for old in allActivities where !isRunning(old) {
+            Task { await old.end(nil, dismissalPolicy: .immediate) }
+        }
+        if let existing = allActivities.first(where: { isRunning($0) }) {
+            // One workday card only: a duplicate running card is ended.
+            for extra in allActivities where isRunning(extra) && extra.id != existing.id {
+                Task { await extra.end(nil, dismissalPolicy: .immediate) }
+            }
             NSLog("[LiveActivity] syncWorkday: updating existing activity id=\(existing.id)")
             workdayActivity = existing
             let newState = WorkdayActivityAttributes.ContentState(
@@ -179,17 +195,25 @@ final class SMLLiveActivityManager {
         }
     }
 
-    func endWorkday() {
+    private func isRunning(_ activity: Activity<WorkdayActivityAttributes>) -> Bool {
+        activity.activityState == .active || activity.activityState == .stale
+    }
+
+    func endWorkday(immediate: Bool = false) {
         // Cancel token observation before clearing the reference.
         workdayTokenTask?.cancel()
         workdayTokenTask = nil
         observedWorkdayActivityId = nil
-        // Capture all running activities before clearing the reference.
-        let allActivities = Activity<WorkdayActivityAttributes>.activities
-        let primary = workdayActivity ?? allActivities.first
+        // Only running activities are ended; an already ended card is left as it is.
+        let allActivities = Activity<WorkdayActivityAttributes>.activities.filter { isRunning($0) }
+        let primary = workdayActivity.flatMap { isRunning($0) ? $0 : nil } ?? allActivities.first
         workdayActivity = nil
         guard primary != nil || !allActivities.isEmpty else { return }
         Task {
+            if immediate {
+                for activity in allActivities { await activity.end(nil, dismissalPolicy: .immediate) }
+                return
+            }
             // Show "Day Ended" on the primary activity for 1 hour.
             if let activity = primary {
                 var state = activity.content.state
@@ -238,12 +262,14 @@ final class SMLLiveActivityManager {
         orderTokenTask?.cancel()
         let isSandbox = UserDefaults(suiteName: "group.ca.stmaryslandscaping.app")?.bool(forKey: "sml_is_sandbox_push") ?? false
         orderTokenTask = Task { [weak self] in
+            var lastHex = ""
             for await tokenData in activity.pushTokenUpdates {
                 guard !Task.isCancelled else { break }
                 let hex = tokenData.map { String(format: "%02x", $0) }.joined()
+                guard hex != lastHex else { continue }
+                lastHex = hex
                 NSLog("[LiveActivity] order push token orderId=\(orderId): \(hex)")
                 self?.onTokenUpdate?("order", hex, orderId, isSandbox)
-                break
             }
         }
     }
@@ -256,9 +282,14 @@ final class SMLLiveActivityManager {
             endOrder(orderId: orderId)
             return
         }
+        // One order card at a time (the server reports one current order): a card left by
+        // another order is ended, and only this order's own card is reused.
+        for other in Activity<OrderActivityAttributes>.activities where other.attributes.orderId != orderId {
+            Task { await other.end(nil, dismissalPolicy: .immediate) }
+        }
         let existing = Activity<OrderActivityAttributes>.activities.first(where: {
-            $0.attributes.orderId == orderId
-        }) ?? Activity<OrderActivityAttributes>.activities.first
+            $0.attributes.orderId == orderId && $0.activityState == .active
+        })
         if let existing = existing {
             orderActivity = existing
             let resolvedName = serviceName.isEmpty ? existing.content.state.serviceName : serviceName
@@ -296,6 +327,20 @@ final class SMLLiveActivityManager {
                     dismissalPolicy: .after(Date().addingTimeInterval(7200))
                 )
             }
+        }
+    }
+
+    /// Signed out: nothing personal stays on the lock screen (Android clears its notification too).
+    func endAllForSignOut() {
+        workdayTokenTask?.cancel(); workdayTokenTask = nil; observedWorkdayActivityId = nil
+        orderTokenTask?.cancel(); orderTokenTask = nil; observedOrderActivityId = nil
+        workdayActivity = nil
+        orderActivity = nil
+        for a in Activity<WorkdayActivityAttributes>.activities {
+            Task { await a.end(nil, dismissalPolicy: .immediate) }
+        }
+        for a in Activity<OrderActivityAttributes>.activities {
+            Task { await a.end(nil, dismissalPolicy: .immediate) }
         }
     }
 

@@ -38,11 +38,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
         registerForPushIfNeeded(application: application)
 
-        if let userInfo = launchOptions?[.remoteNotification] as? [AnyHashable: Any] {
-            DispatchQueue.main.async {
-                PushState.shared.handleRemoteNotification(userInfo: userInfo)
-            }
-        }
+        // A tap that launches the app arrives in userNotificationCenter(_:didReceive:)
+        // (the delegate is set above). Handling launchOptions too opened the page twice.
 
         return true
     }

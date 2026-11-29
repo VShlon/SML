@@ -38,6 +38,20 @@ final class LocationBridge: NSObject, CLLocationManagerDelegate {
 
     /// Запускает непрерывное обновление координат.
     /// Если разрешение ещё не выдано -- сначала запрашивает его.
+    /// Each web view on the Workday page is an owner; GPS runs while at least one owner
+    /// needs it, so one tab leaving the page no longer stops it for another.
+    private var owners = Set<ObjectIdentifier>()
+
+    func startWatching(owner: AnyObject) {
+        owners.insert(ObjectIdentifier(owner))
+        startWatching()
+    }
+
+    func stopWatching(owner: AnyObject) {
+        owners.remove(ObjectIdentifier(owner))
+        if owners.isEmpty { stopWatching() }
+    }
+
     func startWatching() {
         guard !isWatching else { return }
         isWatching = true
